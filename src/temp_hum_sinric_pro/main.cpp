@@ -22,7 +22,7 @@
 #include "web_ui.h"
 
 // ── Default Fallback Credentials (editable anytime via the Web UI) ──
-static constexpr const char *DEFAULT_WIFI_SSID = "MyHome";
+static constexpr const char *DEFAULT_WIFI_SSID = "My_Home";
 static constexpr const char *DEFAULT_WIFI_PASS = "w4@Rwifi??";
 static constexpr const char *DEFAULT_HOSTNAME = "TempSensor";
 static constexpr const char *SETUP_AP_SSID = "TempSensor-Setup";
