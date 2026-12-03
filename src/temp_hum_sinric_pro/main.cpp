@@ -455,7 +455,14 @@ static bool handleOTAUpdate(const String &url, int major, int minor, int patch, 
 
 static void setupWiFi()
 {
+  WiFi.persistent(false);
+  WiFi.softAPdisconnect(true);
+  WiFi.disconnect(true);
+  delay(100);
+
   WiFi.mode(WIFI_STA);
+  WiFi.setTxPower(WIFI_POWER_8_5dBm); // Prevents ESP32-C3 SuperMini RF/LDO brownout
+  WiFi.setSleep(false);
   WiFi.setHostname(cfg.hostname.c_str());
 
   if (cfg.wifiSsid.length() > 0)
@@ -473,7 +480,7 @@ static void setupWiFi()
   if (WiFi.status() == WL_CONNECTED)
   {
     apMode = false;
-    addLog("Wi-Fi connected. IP: " + WiFi.localIP().toString());
+    addLog("Wi-Fi connected. IP: " + WiFi.localIP().toString() + " (RSSI: " + String(WiFi.RSSI()) + " dBm)");
     if (MDNS.begin(cfg.hostname.c_str()))
     {
       addLog("mDNS ready: http://" + cfg.hostname + ".local");
@@ -481,10 +488,34 @@ static void setupWiFi()
   }
   else
   {
+    wl_status_t st = WiFi.status();
+    addLog("Wi-Fi STA failed (status=" + String(static_cast<int>(st)) + "). Scanning 2.4GHz networks...");
+
+    WiFi.disconnect(true);
+    delay(100);
+    int n = WiFi.scanNetworks();
+    if (n <= 0)
+    {
+      addLog("Wi-Fi scan found 0 networks (check antenna/5V power).");
+    }
+    else
+    {
+      String list = "Visible SSIDs:";
+      for (int i = 0; i < n && i < 8; i++)
+      {
+        list += " [" + WiFi.SSID(i) + " " + String(WiFi.RSSI(i)) + "dBm]";
+      }
+      addLog(list);
+    }
+    WiFi.scanDelete();
+
     apMode = true;
-    WiFi.mode(WIFI_AP_STA);
-    WiFi.softAP(SETUP_AP_SSID);
-    addLog("Wi-Fi failed. Started Setup AP '" + String(SETUP_AP_SSID) + "' at http://" + WiFi.softAPIP().toString());
+    WiFi.mode(WIFI_AP);
+    WiFi.setTxPower(WIFI_POWER_8_5dBm);
+    bool apOk = WiFi.softAP(SETUP_AP_SSID, nullptr, 1, 0, 4);
+    delay(100);
+    addLog(String(apOk ? "Started Setup AP '" : "FAILED to start AP '") +
+           String(SETUP_AP_SSID) + "' at http://" + WiFi.softAPIP().toString());
   }
 }
 
