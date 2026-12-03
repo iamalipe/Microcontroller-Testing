@@ -73,7 +73,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
     background: var(--surface-alt); color: var(--text); font: inherit; font-size: 0.92rem; font-weight: 600;
     cursor: pointer; text-decoration: none;
   }
-  button.primary { background: var(--accent); color: #081018; border-color: var(--accent); }
+  button.primary, .btn-link.primary { background: var(--accent); color: #081018; border-color: var(--accent); }
   button.danger { border-color: var(--err); color: #fca5a5; }
   button:hover, .btn-link:hover { filter: brightness(1.1); }
   button:focus-visible, .btn-link:focus-visible, input:focus-visible, select:focus-visible {
@@ -139,6 +139,10 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
     min-height: 1.5rem; padding: 0.55rem 0.85rem; border-radius: 8px;
     background: var(--surface-alt); border: 1px solid var(--border); font-size: 0.9rem;
   }
+  .storage-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem; margin-bottom: 0.65rem; }
+  progress { width: 100%; height: 12px; accent-color: var(--accent); border-radius: 999px; }
+  progress.warn { accent-color: var(--warn); }
+  progress.err { accent-color: var(--err); }
   .visually-hidden:where(:not(:focus-within, :active)) {
     position: absolute !important; clip-path: inset(50%) !important; overflow: hidden !important;
     width: 1px !important; height: 1px !important; margin: -1px !important; padding: 0 !important;
@@ -188,23 +192,38 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
     Ready.
   </div>
 
+  <section class="panel" aria-labelledby="storage-heading">
+    <div class="panel-head">
+      <h2 id="storage-heading">Persistent Flash Storage (Avg Readings + Date/Time)</h2>
+      <div class="actions">
+        <a class="btn-link primary" href="/api/history.csv" download="persistent_avg_log.csv">Download Persistent CSV</a>
+        <button type="button" class="danger" id="btn-clear-history">Clear Stored History</button>
+      </div>
+    </div>
+    <div class="storage-row">
+      <span id="store-usage">Used: -- / -- (0%)</span>
+      <span class="sub" id="store-records">Records: 0 | Auto-prunes oldest at 90%</span>
+    </div>
+    <progress id="store-prog" max="100" value="0" aria-labelledby="store-usage"></progress>
+  </section>
+
   <section class="panel" aria-labelledby="readings-heading">
     <div class="panel-head">
-      <h2 id="readings-heading">Recent Sensor Readings</h2>
+      <h2 id="readings-heading">Recent Live Sensor Readings</h2>
       <div class="actions">
         <button type="button" id="btn-read-now">Read Sensors Now</button>
         <button type="button" class="primary" id="btn-push-now">Push to Sinric Pro</button>
         <button type="button" id="btn-toggle-poll" aria-pressed="true">Auto-Refresh: ON</button>
-        <a class="btn-link" href="/api/export.csv" download="temp_humidity_log.csv">Download CSV</a>
+        <a class="btn-link" href="/api/export.csv" download="temp_humidity_live.csv">Download Live CSV</a>
       </div>
     </div>
     <div tabindex="0" role="region" aria-labelledby="readings-caption" class="table-wrapper">
       <table>
-        <caption id="readings-caption">Latest buffered samples in Celsius (°C) and Relative Humidity (%RH)</caption>
+        <caption id="readings-caption">Latest buffered live samples in Celsius (°C) and Relative Humidity (%RH)</caption>
         <thead>
           <tr>
             <th>Sample</th>
-            <th>Uptime (s)</th>
+            <th>Date / Time</th>
             <th>AHT21B °C</th>
             <th>NSHT30 °C</th>
             <th>Avg °C</th>
@@ -327,6 +346,14 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
             <option value="2">NOVOSENSE NSHT30 only (0x44)</option>
           </select>
         </div>
+
+        <div class="field">
+          <label for="tzOffsetMin">Timezone Offset (minutes from UTC) <span aria-hidden="true">*</span></label>
+          <span id="tz-hint" class="hint">e.g. 330 for UTC+05:30, 0 for UTC</span>
+          <input type="number" id="tzOffsetMin" name="tzOffsetMin" required min="-720" max="840"
+                 inputmode="numeric" aria-describedby="tz-hint" data-error="tz-err">
+          <div id="tz-err" class="error-msg"><span role="img" aria-label="Error">!</span> Enter a value between -720 and 840.</div>
+        </div>
       </fieldset>
 
       <div class="actions">
@@ -352,11 +379,13 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
     el.className = 'badge ' + cls;
   };
 
+  const fmtBytes = (b) => b < 1024 ? `${b} B` : `${(b / 1024).toFixed(1)} KB`;
+
   async function fetchStatus() {
     const res = await fetch('/api/status');
     const d = await res.json();
 
-    $('sys-meta').textContent = `FW: v${d.fwVersion} | IP: ${d.ip} | Host: ${d.hostname}.local | RSSI: ${d.rssi} dBm | Uptime: ${Math.floor(d.uptimeMs / 1000)}s | Heap: ${d.freeHeap} B`;
+    $('sys-meta').textContent = `FW: v${d.fwVersion} | Time: ${d.dateTime}${d.ntpSynced ? '' : ' (waiting NTP)'} | IP: ${d.ip} | Host: ${d.hostname}.local | RSSI: ${d.rssi} dBm | Heap: ${d.freeHeap} B`;
 
     setBadge('badge-wifi', d.wifiMode === 'AP' ? 'Wi-Fi: Setup AP' : `Wi-Fi: ${d.ip}`, d.wifiConnected ? 'ok' : 'warn');
 
@@ -379,6 +408,17 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
     $('val-sinric-cnt').textContent = `${d.sinricPushOk} pushed / ${d.sinricPushFail} err`;
     $('val-sinric-last').textContent = d.lastPushStatus || 'No pushes yet';
 
+    if (d.storage) {
+      const s = d.storage;
+      $('store-usage').textContent = s.ready
+        ? `Used: ${fmtBytes(s.usedBytes)} / ${fmtBytes(s.totalBytes)} (${s.usedPct.toFixed(1)}%)`
+        : 'Storage unavailable';
+      $('store-records').textContent = `Stored Records: ${s.totalRecords} | Chunks: ${s.chunkCount} | Pruned Events: ${s.pruneCount} (auto-prunes at ${s.pruneThresholdPct}%)`;
+      const prog = $('store-prog');
+      prog.value = Math.min(100, Math.max(0, s.usedPct));
+      prog.className = s.usedPct >= s.pruneThresholdPct ? 'err' : (s.usedPct >= 75 ? 'warn' : '');
+    }
+
     if (!configLoaded) {
       $('wifiSsid').value = d.cfg.wifiSsid || '';
       $('wifiPass').placeholder = d.cfg.hasWifiPass ? 'Saved (leave blank to keep)' : 'Enter Wi-Fi password';
@@ -389,6 +429,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
       $('sampleSec').value = d.cfg.sampleSec;
       $('sinricSec').value = d.cfg.sinricSec;
       $('sinricSource').value = String(d.cfg.sinricSource);
+      $('tzOffsetMin').value = d.cfg.tzOffsetMin;
       configLoaded = true;
     }
   }
@@ -409,7 +450,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
       return;
     }
 
-    const labels = ['Uptime (s)', 'AHT21B °C', 'NSHT30 °C', 'Avg °C', 'AHT21B %RH', 'NSHT30 %RH', 'Avg %RH', 'Sinric'];
+    const labels = ['Date / Time', 'AHT21B °C', 'NSHT30 °C', 'Avg °C', 'AHT21B %RH', 'NSHT30 %RH', 'Avg %RH', 'Sinric'];
     for (const r of rows) {
       const tr = document.createElement('tr');
       const th = document.createElement('th');
@@ -418,7 +459,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
       tr.appendChild(th);
 
       const vals = [
-        (r.uptimeMs / 1000).toFixed(1),
+        r.dateTime || `${(r.uptimeMs / 1000).toFixed(1)}s`,
         r.ahtT === null ? 'NaN' : r.ahtT.toFixed(2),
         r.nshtT === null ? 'NaN' : r.nshtT.toFixed(2),
         r.avgT === null ? 'NaN' : r.avgT.toFixed(2),
@@ -500,6 +541,13 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
     await fetch('/api/logs/clear', { method: 'POST' });
     setStatus('System logs cleared.');
     await fetchLogs();
+  });
+
+  $('btn-clear-history').addEventListener('click', async () => {
+    const res = await fetch('/api/history/clear', { method: 'POST' });
+    const data = await res.json();
+    setStatus(data.message || 'Persistent history cleared.');
+    await refreshAll();
   });
 
   $('btn-reboot').addEventListener('click', async () => {

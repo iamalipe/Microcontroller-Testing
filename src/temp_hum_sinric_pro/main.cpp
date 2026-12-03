@@ -27,8 +27,10 @@
 #include <SinricPro.h>
 #include <SinricProTemperaturesensor.h>
 #include <math.h>
+#include <time.h>
 
 #include "sensors.h"
+#include "storage.h"
 #include "web_ui.h"
 
 // ── Default Fallback Credentials (editable anytime via the Web UI) ──
@@ -48,12 +50,14 @@ struct AppConfig
   uint32_t sampleSec;
   uint32_t sinricSec;
   uint8_t sinricSource; // 0 = Average, 1 = AHT21B, 2 = NSHT30
+  int32_t tzOffsetMin;
 };
 
 struct ReadingRecord
 {
   uint32_t id;
   uint32_t uptimeMs;
+  char dateTime[24];
   float ahtT;
   float ahtH;
   bool ahtOk;
@@ -151,6 +155,26 @@ static String jsonFloat(float v)
   return String(v, 2);
 }
 
+static String getFormattedDateTime(bool &outSynced)
+{
+  time_t nowSec = time(nullptr);
+  if (nowSec >= 1700000000)
+  {
+    struct tm tmInfo;
+    if (localtime_r(&nowSec, &tmInfo) != nullptr)
+    {
+      outSynced = true;
+      char buf[24];
+      strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tmInfo);
+      return String(buf);
+    }
+  }
+  outSynced = false;
+  char buf[24];
+  snprintf(buf, sizeof(buf), "unsynced+%lus", static_cast<unsigned long>(millis() / 1000UL));
+  return String(buf);
+}
+
 // ── NVS Config Persistence ──────────────────────────────────
 
 static void loadConfig()
@@ -169,6 +193,7 @@ static void loadConfig()
   {
     cfg.sinricSource = 0;
   }
+  cfg.tzOffsetMin = constrain(prefs.getInt("tzOffsetMin", 330), -720, 840);
   prefs.end();
 }
 
@@ -184,6 +209,7 @@ static void saveConfig()
   prefs.putUInt("sampleSec", cfg.sampleSec);
   prefs.putUInt("sinricSec", cfg.sinricSec);
   prefs.putUChar("sinricSrc", cfg.sinricSource);
+  prefs.putInt("tzOffsetMin", cfg.tzOffsetMin);
   prefs.end();
 }
 
@@ -285,7 +311,7 @@ static bool pushReadingToSinric(ReadingRecord &r, String &outMessage)
   return false;
 }
 
-static ReadingRecord &sampleSensors()
+static ReadingRecord &sampleSensors(bool persistToFlash = true)
 {
   if (!ahtReady)
   {
@@ -310,14 +336,23 @@ static ReadingRecord &sampleSensors()
   float avgT = (ahtOk && nshtOk) ? ((ahtT + nshtT) * 0.5f) : NAN;
   float avgH = (ahtOk && nshtOk) ? ((ahtH + nshtH) * 0.5f) : NAN;
 
+  bool ntpSynced = false;
+  String dt = getFormattedDateTime(ntpSynced);
+
   sampleCounter++;
-  ReadingRecord rec{
-      sampleCounter,
-      millis(),
-      ahtT, ahtH, ahtOk,
-      nshtT, nshtH, nshtOk,
-      avgT, avgH,
-      false};
+  ReadingRecord rec{};
+  rec.id = sampleCounter;
+  rec.uptimeMs = millis();
+  snprintf(rec.dateTime, sizeof(rec.dateTime), "%s", dt.c_str());
+  rec.ahtT = ahtT;
+  rec.ahtH = ahtH;
+  rec.ahtOk = ahtOk;
+  rec.nshtT = nshtT;
+  rec.nshtH = nshtH;
+  rec.nshtOk = nshtOk;
+  rec.avgT = avgT;
+  rec.avgH = avgH;
+  rec.pushed = false;
 
   size_t idx = readingHead;
   readingRing[idx] = rec;
@@ -336,9 +371,25 @@ static ReadingRecord &sampleSensors()
   curAvgT = avgT;
   curAvgH = avgH;
 
-  char line[160];
+  if (persistToFlash)
+  {
+    float pT = (ahtOk && nshtOk) ? avgT : (ahtOk ? ahtT : (nshtOk ? nshtT : NAN));
+    float pH = (ahtOk && nshtOk) ? avgH : (ahtOk ? ahtH : (nshtOk ? nshtH : NAN));
+    if (!isnan(pT) && !isnan(pH))
+    {
+      uint32_t pruned = 0;
+      storageAppendAvg(dt, pT, pH, pruned);
+      if (pruned > 0)
+      {
+        addLog("Storage >=90% full: deleted " + String(pruned) + " oldest log chunk(s).");
+      }
+    }
+  }
+
+  char line[180];
   snprintf(line, sizeof(line),
-           "Sample #%lu | AHT21B: %.2f C (%.2f%%) | NSHT30: %.2f C (%.2f%%) | Avg: %.2f C (%.2f%%)",
+           "[%s] Sample #%lu | AHT21B: %.2f C (%.2f%%) | NSHT30: %.2f C (%.2f%%) | Avg: %.2f C (%.2f%%)",
+           dt.c_str(),
            static_cast<unsigned long>(rec.id),
            ahtOk ? ahtT : NAN, ahtOk ? ahtH : NAN,
            nshtOk ? nshtT : NAN, nshtOk ? nshtH : NAN,
@@ -485,6 +536,8 @@ static void setupWiFi()
     {
       addLog("mDNS ready: http://" + cfg.hostname + ".local");
     }
+    configTime(static_cast<long>(cfg.tzOffsetMin) * 60L, 0, "pool.ntp.org", "time.nist.gov");
+    addLog("NTP configured (UTC offset: " + String(cfg.tzOffsetMin) + " min).");
   }
   else
   {
@@ -564,9 +617,17 @@ static void handleStatus()
   bool wifiConnected = (WiFi.status() == WL_CONNECTED);
   String ip = wifiConnected ? WiFi.localIP().toString() : WiFi.softAPIP().toString();
   int rssi = wifiConnected ? WiFi.RSSI() : 0;
+  bool ntpSynced = false;
+  String dt = getFormattedDateTime(ntpSynced);
+  refreshStorageBytes();
+  float usedPct = (storeStats.totalBytes > 0)
+                      ? (static_cast<float>(storeStats.usedBytes) * 100.0f / static_cast<float>(storeStats.totalBytes))
+                      : 0.0f;
 
   String json = "{";
   json += "\"fwVersion\":\"" + String(FIRMWARE_VERSION) + "\",";
+  json += "\"dateTime\":\"" + jsonEscape(dt) + "\",";
+  json += "\"ntpSynced\":" + String(ntpSynced ? "true" : "false") + ",";
   json += "\"uptimeMs\":" + String(millis()) + ",";
   json += "\"freeHeap\":" + String(ESP.getFreeHeap()) + ",";
   json += "\"wifiMode\":\"" + String(apMode ? "AP" : "STA") + "\",";
@@ -587,6 +648,16 @@ static void handleStatus()
   json += "\"sinricPushOk\":" + String(sinricPushOk) + ",";
   json += "\"sinricPushFail\":" + String(sinricPushFail) + ",";
   json += "\"lastPushStatus\":\"" + jsonEscape(lastPushStatus) + "\",";
+  json += "\"storage\":{";
+  json += "\"ready\":" + String(storeStats.ready ? "true" : "false") + ",";
+  json += "\"totalBytes\":" + String(storeStats.totalBytes) + ",";
+  json += "\"usedBytes\":" + String(storeStats.usedBytes) + ",";
+  json += "\"usedPct\":" + String(usedPct, 1) + ",";
+  json += "\"totalRecords\":" + String(storeStats.totalRecords) + ",";
+  json += "\"chunkCount\":" + String(storeStats.chunkCount) + ",";
+  json += "\"pruneCount\":" + String(storeStats.pruneCount) + ",";
+  json += "\"pruneThresholdPct\":" + String(kPruneThresholdPct);
+  json += "},";
   json += "\"cfg\":{";
   json += "\"wifiSsid\":\"" + jsonEscape(cfg.wifiSsid) + "\",";
   json += "\"hasWifiPass\":" + String(cfg.wifiPass.length() > 0 ? "true" : "false") + ",";
@@ -596,7 +667,8 @@ static void handleStatus()
   json += "\"deviceId\":\"" + jsonEscape(cfg.deviceId) + "\",";
   json += "\"sampleSec\":" + String(cfg.sampleSec) + ",";
   json += "\"sinricSec\":" + String(cfg.sinricSec) + ",";
-  json += "\"sinricSource\":" + String(cfg.sinricSource);
+  json += "\"sinricSource\":" + String(cfg.sinricSource) + ",";
+  json += "\"tzOffsetMin\":" + String(cfg.tzOffsetMin);
   json += "}}";
 
   server.send(200, "application/json", json);
@@ -616,6 +688,7 @@ static void handleReadings()
     }
     json += "{\"id\":" + String(r.id);
     json += ",\"uptimeMs\":" + String(r.uptimeMs);
+    json += ",\"dateTime\":\"" + jsonEscape(String(r.dateTime)) + "\"";
     json += ",\"ahtT\":" + jsonFloat(r.ahtOk ? r.ahtT : NAN);
     json += ",\"ahtH\":" + jsonFloat(r.ahtOk ? r.ahtH : NAN);
     json += ",\"nshtT\":" + jsonFloat(r.nshtOk ? r.nshtT : NAN);
@@ -630,7 +703,7 @@ static void handleReadings()
 
 static void handleExportCsv()
 {
-  String csv = "sample,uptime_ms,aht21b_temp_c,nsht30_temp_c,avg_temp_c,aht21b_hum_pct,nsht30_hum_pct,avg_hum_pct,sinric_pushed\n";
+  String csv = "sample,datetime,uptime_ms,aht21b_temp_c,nsht30_temp_c,avg_temp_c,aht21b_hum_pct,nsht30_hum_pct,avg_hum_pct,sinric_pushed\n";
   for (size_t i = 0; i < readingCount; i++)
   {
     // Chronological order (oldest to newest)
@@ -638,7 +711,7 @@ static void handleExportCsv()
     size_t idx = (startIdx + i) % kMaxReadings;
     const ReadingRecord &r = readingRing[idx];
 
-    csv += String(r.id) + "," + String(r.uptimeMs) + ",";
+    csv += String(r.id) + "," + String(r.dateTime) + "," + String(r.uptimeMs) + ",";
     csv += (r.ahtOk ? String(r.ahtT, 2) : "NaN") + ",";
     csv += (r.nshtOk ? String(r.nshtT, 2) : "NaN") + ",";
     csv += (isnan(r.avgT) ? "NaN" : String(r.avgT, 2)) + ",";
@@ -647,8 +720,20 @@ static void handleExportCsv()
     csv += (isnan(r.avgH) ? "NaN" : String(r.avgH, 2)) + ",";
     csv += String(r.pushed ? 1 : 0) + "\n";
   }
-  server.sendHeader("Content-Disposition", "attachment; filename=temp_humidity_log.csv");
+  server.sendHeader("Content-Disposition", "attachment; filename=temp_humidity_live.csv");
   server.send(200, "text/csv", csv);
+}
+
+static void handleHistoryCsv()
+{
+  storageStreamCsv(server);
+}
+
+static void handleClearHistory()
+{
+  storageClearAll();
+  addLog("Persistent sensor history cleared via web UI.");
+  server.send(200, "application/json", "{\"ok\":true,\"message\":\"Persistent storage cleared.\"}");
 }
 
 static void handleLogs()
@@ -677,14 +762,14 @@ static void handleClearLogs()
 
 static void handleReadNow()
 {
-  ReadingRecord &rec = sampleSensors();
+  ReadingRecord &rec = sampleSensors(false);
   String msg = "Sample #" + String(rec.id) + " recorded.";
   server.send(200, "application/json", "{\"ok\":true,\"message\":\"" + jsonEscape(msg) + "\"}");
 }
 
 static void handlePushNow()
 {
-  ReadingRecord &rec = sampleSensors();
+  ReadingRecord &rec = sampleSensors(false);
   String msg;
   bool ok = pushReadingToSinric(rec, msg);
   server.send(ok ? 200 : 400, "application/json",
@@ -714,6 +799,9 @@ static void handleSaveConfig()
   uint32_t newSampleSec = constrain(static_cast<uint32_t>(server.arg("sampleSec").toInt()), 2U, 3600U);
   uint32_t newSinricSec = constrain(static_cast<uint32_t>(server.arg("sinricSec").toInt()), 10U, 86400U);
   uint8_t newSrc = static_cast<uint8_t>(constrain(server.arg("sinricSource").toInt(), 0L, 2L));
+  int32_t newTzMin = server.hasArg("tzOffsetMin")
+                         ? static_cast<int32_t>(constrain(server.arg("tzOffsetMin").toInt(), -720L, 840L))
+                         : cfg.tzOffsetMin;
 
   bool needsReboot = (newSsid != cfg.wifiSsid) ||
                      (newPass.length() > 0 && newPass != cfg.wifiPass) ||
@@ -721,6 +809,8 @@ static void handleSaveConfig()
                      (newKey != cfg.appKey) ||
                      (newSecret.length() > 0 && newSecret != cfg.appSecret) ||
                      (newDevId != cfg.deviceId);
+
+  bool tzChanged = (newTzMin != cfg.tzOffsetMin);
 
   cfg.wifiSsid = newSsid;
   if (newPass.length() > 0)
@@ -737,8 +827,13 @@ static void handleSaveConfig()
   cfg.sampleSec = newSampleSec;
   cfg.sinricSec = newSinricSec;
   cfg.sinricSource = newSrc;
+  cfg.tzOffsetMin = newTzMin;
 
   saveConfig();
+  if (tzChanged && WiFi.status() == WL_CONNECTED)
+  {
+    configTime(static_cast<long>(cfg.tzOffsetMin) * 60L, 0, "pool.ntp.org", "time.nist.gov");
+  }
   addLog("Configuration saved via web UI.");
 
   if (needsReboot)
@@ -782,6 +877,16 @@ void setup()
 
   loadConfig();
 
+  if (storageInit())
+  {
+    addLog("LittleFS ready: " + String(storeStats.usedBytes) + " / " + String(storeStats.totalBytes) +
+           " B used (" + String(storeStats.totalRecords) + " stored avg records).");
+  }
+  else
+  {
+    addLog("[ERR] LittleFS mount failed!");
+  }
+
   Wire.begin(SDA_PIN, SCL_PIN);
   String scanLine = "I2C scan:";
   for (uint8_t addr = 1; addr < 127; addr++)
@@ -814,6 +919,8 @@ void setup()
   server.on("/api/status", HTTP_GET, handleStatus);
   server.on("/api/readings", HTTP_GET, handleReadings);
   server.on("/api/export.csv", HTTP_GET, handleExportCsv);
+  server.on("/api/history.csv", HTTP_GET, handleHistoryCsv);
+  server.on("/api/history/clear", HTTP_POST, handleClearHistory);
   server.on("/api/logs", HTTP_GET, handleLogs);
   server.on("/api/logs/clear", HTTP_POST, handleClearLogs);
   server.on("/api/read", HTTP_POST, handleReadNow);
@@ -824,8 +931,8 @@ void setup()
   server.begin();
   addLog("HTTP Web UI started on port 80.");
 
-  // Take first reading immediately
-  sampleSensors();
+  // Take first reading immediately (non-persistent until first log interval)
+  sampleSensors(false);
   lastSampleMs = millis();
 }
 
@@ -847,7 +954,7 @@ void loop()
   if (now - lastSampleMs >= cfg.sampleSec * 1000UL)
   {
     lastSampleMs = now;
-    ReadingRecord &rec = sampleSensors();
+    ReadingRecord &rec = sampleSensors(true);
 
     if (sinricConfigured && WiFi.status() == WL_CONNECTED && SinricPro.isConnected())
     {
