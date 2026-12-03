@@ -2,6 +2,16 @@
 // 1. ASAIR AHT21B @ 0x38
 // 2. NOVOSENSE NSHT30 @ 0x44
 
+// Initial USB flash (required once to write the min_spiffs.csv partition table):
+// pio run -e esp32c3-sm-temp_hum_sinric_pro -t clean -t upload -t monitor
+
+// For future OTA updates:
+// Bump #define FIRMWARE_VERSION (e.g. "1.0.1") in src/temp_hum_sinric_pro/main.cpp.
+// Build the .bin without uploading:
+// pio run -e esp32c3-sm-temp_hum_sinric_pro
+// Upload .pio/build/esp32c3-sm-temp_hum_sinric_pro/firmware.bin in Sinric Pro Portal → OTA Updates → Add OTA Update with the matching version (1.0.1).
+
+
 // Must be defined BEFORE #include <SinricPro.h> for SinricPro OTA reporting
 #define FIRMWARE_VERSION "1.0.0"
 
